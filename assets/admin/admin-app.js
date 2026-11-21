@@ -47,75 +47,142 @@
   }
 
   /* =====================================================================
-   * Gate: token encrypted with a PIN in localStorage
+   * Gate: token encrypted with a passphrase. The encrypted vault is stored
+   * in the repo (VAULT_PATH) so any device can unlock with the passphrase
+   * alone; localStorage keeps a copy as a fallback.
    * ===================================================================== */
+  var VAULT_PATH = 'assets/admin/vault.json';
+  var MIN_PASSPHRASE = 12;
   var token = null;
+  var remoteVault = null;
 
-  function getVault() {
+  function isVault(v) {
+    return !!(v && v.salt && v.iv && v.ciphertext);
+  }
+
+  function getLocalVault() {
     try {
       var raw = localStorage.getItem(VAULT_KEY);
-      return raw ? JSON.parse(raw) : null;
+      var v = raw ? JSON.parse(raw) : null;
+      return isVault(v) ? v : null;
     } catch (e) {
       return null;
     }
+  }
+
+  function setLocalVault(vault) {
+    try { localStorage.setItem(VAULT_KEY, JSON.stringify(vault)); } catch (e) { /* still usable this session */ }
+  }
+
+  function getVault() {
+    return remoteVault || getLocalVault();
+  }
+
+  // Read straight from raw.githubusercontent so a fresh save is visible
+  // without waiting for GitHub Pages to rebuild. No token needed.
+  function fetchRemoteVault() {
+    return fetch(RAW_BASE + VAULT_PATH + '?t=' + Date.now(), { cache: 'no-store' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (v) { return isVault(v) ? v : null; })
+      .catch(function () { return null; });
+  }
+
+  function saveVaultToRepo(vault, t) {
+    return GitHubAPI.getFile(VAULT_PATH, t).then(function (existing) {
+      return GitHubAPI.putFile(
+        VAULT_PATH,
+        btoa(JSON.stringify(vault, null, 2)),
+        'Update admin vault',
+        t,
+        existing ? existing.sha : undefined
+      );
+    }).then(function () {
+      remoteVault = vault;
+    });
   }
 
   function showGate(view) {
     $('admin-app').hidden = true;
     $('lock-btn').hidden = true;
     $('gate').hidden = false;
+    $('gate-loading').hidden = true;
     $('gate-setup').hidden = view !== 'setup';
     $('gate-pin').hidden = view !== 'pin';
     var focusEl = view === 'setup' ? $('setup-token') : $('pin-input');
     setTimeout(function () { focusEl.focus(); }, 0);
   }
 
-  function enterApp(t) {
+  function enterApp(t, notice) {
     token = t;
     $('gate').hidden = true;
     $('admin-app').hidden = false;
     $('lock-btn').hidden = false;
     loadManifest();
+    if (notice) window.alert(notice);
   }
 
   $('setup-save').addEventListener('click', function () {
+    var btn = $('setup-save');
     var t = $('setup-token').value.trim();
     var pin = $('setup-pin').value;
     var errEl = $('setup-error');
     errEl.textContent = '';
     if (!t) { errEl.textContent = 'กรุณาใส่ GitHub token'; return; }
-    if (pin.length < 6) { errEl.textContent = 'PIN ต้องยาวอย่างน้อย 6 ตัว'; return; }
-    if (pin !== $('setup-pin-confirm').value) { errEl.textContent = 'PIN กับช่องยืนยันไม่ตรงกัน'; return; }
+    if (pin.length < MIN_PASSPHRASE) { errEl.textContent = 'รหัสผ่านต้องยาวอย่างน้อย ' + MIN_PASSPHRASE + ' ตัว'; return; }
+    if (pin !== $('setup-pin-confirm').value) { errEl.textContent = 'รหัสผ่านกับช่องยืนยันไม่ตรงกัน'; return; }
 
+    btn.disabled = true;
     GitHubAPI.validateToken(t).then(function (ok) {
       if (!ok) { errEl.textContent = 'token ไม่ถูกต้อง หรือไม่มีสิทธิ์เข้าถึง repo นี้'; return; }
       return CryptoVault.encryptToken(t, pin).then(function (vault) {
-        try { localStorage.setItem(VAULT_KEY, JSON.stringify(vault)); } catch (e) { /* still usable this session */ }
+        setLocalVault(vault);
         $('setup-token').value = '';
         $('setup-pin').value = '';
         $('setup-pin-confirm').value = '';
-        enterApp(t);
+        return saveVaultToRepo(vault, t).then(function () {
+          enterApp(t);
+        }, function (err) {
+          enterApp(t, 'บันทึกไว้ในเครื่องนี้แล้ว แต่บันทึกขึ้น repo ไม่สำเร็จ (' + err.message + ')\nเครื่องอื่นจะยังเข้าด้วยรหัสผ่านนี้ไม่ได้ ลอง "ตั้งค่าใหม่" อีกครั้งภายหลัง');
+        });
       });
     }).catch(function () {
       errEl.textContent = 'ติดต่อ GitHub ไม่ได้ ตรวจสอบอินเทอร์เน็ตแล้วลองใหม่';
+    }).then(function () {
+      btn.disabled = false;
     });
   });
 
   function unlock() {
+    var btn = $('pin-unlock');
     var errEl = $('pin-error');
     errEl.textContent = '';
     var vault = getVault();
     if (!vault) { showGate('setup'); return; }
-    CryptoVault.decryptToken(vault, $('pin-input').value).then(function (t) {
+    var pin = $('pin-input').value;
+    btn.disabled = true;
+    CryptoVault.decryptToken(vault, pin).then(function (t) {
       return GitHubAPI.validateToken(t).then(function (ok) {
-        if (!ok) { errEl.textContent = 'token ที่บันทึกไว้หมดอายุหรือใช้ไม่ได้แล้ว กด “ลืม PIN” เพื่อใส่ token ใหม่'; return; }
+        if (!ok) { errEl.textContent = 'token ที่บันทึกไว้หมดอายุหรือใช้ไม่ได้แล้ว กด “ลืมรหัสผ่าน” เพื่อใส่ token ใหม่'; return; }
         $('pin-input').value = '';
-        enterApp(t);
+        setLocalVault(vault);
+        if (remoteVault) { enterApp(t); return; }
+        // Vault exists only on this device (created before the shared vault).
+        if (pin.length < MIN_PASSPHRASE) {
+          enterApp(t, 'ตอนนี้เข้าได้เฉพาะเครื่องนี้\nถ้าอยากเข้าจากทุกเครื่องด้วยรหัสผ่านอย่างเดียว ให้ล็อกหน้านี้แล้วกด “ลืมรหัสผ่าน? ตั้งค่าใหม่” และตั้งรหัสผ่านยาว ' + MIN_PASSPHRASE + ' ตัวขึ้นไป');
+          return;
+        }
+        return saveVaultToRepo(vault, t).then(function () {
+          enterApp(t, 'ซิงค์เรียบร้อย ต่อไปเครื่องอื่นเข้าได้ด้วยรหัสผ่านนี้');
+        }, function (err) {
+          enterApp(t, 'เข้าสู่ระบบแล้ว แต่บันทึกขึ้น repo ไม่สำเร็จ (' + err.message + ')');
+        });
       }, function () {
         errEl.textContent = 'ติดต่อ GitHub ไม่ได้ ตรวจสอบอินเทอร์เน็ตแล้วลองใหม่';
       });
     }, function () {
-      errEl.textContent = 'PIN ไม่ถูกต้อง';
+      errEl.textContent = 'รหัสผ่านไม่ถูกต้อง';
+    }).then(function () {
+      btn.disabled = false;
     });
   }
 
@@ -125,7 +192,7 @@
 
   $('pin-forgot').addEventListener('click', function (e) {
     e.preventDefault();
-    if (!window.confirm('ล้างข้อมูลเข้าสู่ระบบที่บันทึกไว้ในเครื่องนี้? จะต้องใส่ GitHub token ใหม่')) return;
+    if (!window.confirm('ตั้งค่าใหม่? จะต้องใส่ GitHub token อีกครั้ง และรหัสผ่านใหม่จะใช้แทนรหัสเดิมในทุกเครื่อง')) return;
     try { localStorage.removeItem(VAULT_KEY); } catch (err) { /* ignore */ }
     showGate('setup');
   });
@@ -544,5 +611,8 @@
   });
 
   /* ---- start ---- */
-  showGate(getVault() ? 'pin' : 'setup');
+  fetchRemoteVault().then(function (v) {
+    remoteVault = v;
+    showGate(getVault() ? 'pin' : 'setup');
+  });
 })();
